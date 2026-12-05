@@ -178,7 +178,7 @@ new file mode 100644
 index 0000000..3ef91c8
 --- /dev/null
 +++ b/android/app/src/main/java/com/peasyo/input/KeyboardMouseMapper.java
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,330 @@
 +package com.peasyo.input;
 +
 +import android.content.Context;
@@ -217,6 +217,7 @@ index 0000000..3ef91c8
 +    private final Handler handler = new Handler(Looper.getMainLooper());
 +
 +    private boolean mouseEnabled = true; // F12 alterna
++    private boolean vehicleMode; // T alterna entre modo a pé e veículo
 +    private boolean running;
 +    private int lastButtons;
 +    private int lastMouseButtons;
@@ -297,6 +298,11 @@ index 0000000..3ef91c8
 +        boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
 +        if (!down && event.getAction() != KeyEvent.ACTION_UP) return false;
 +
++        if (code == KeyEvent.KEYCODE_T) {
++            if (down && event.getRepeatCount() == 0) toggleVehicleMode();
++            return true;
++        }
++
 +        if (code == KeyEvent.KEYCODE_F10 || code == KeyEvent.KEYCODE_F11 || code == KeyEvent.KEYCODE_F12) {
 +            if (down && event.getRepeatCount() == 0) onShortcut(code);
 +            return true;
@@ -312,6 +318,11 @@ index 0000000..3ef91c8
 +        }
 +        push();
 +        return true;
++    }
++
++    private void toggleVehicleMode() {
++        vehicleMode = !vehicleMode;
++        toast(vehicleMode ? "Modo veículo" : "Modo a pé");
 +    }
 +
 +    private void onShortcut(int code) {
@@ -333,7 +344,20 @@ index 0000000..3ef91c8
 +    }
 +
 +    /** Mapeamento do teclado para o GTA 6. Edite aqui para trocar as teclas. */
-+    private static Object bindingFor(int code) {
++    private Object bindingFor(int code) {
++        // No veículo: WASD controla direção e acelerador/freio.
++        // I/K movimentam o eixo vertical do analógico esquerdo em motos e aviões.
++        if (vehicleMode) {
++            switch (code) {
++                case KeyEvent.KEYCODE_W: return KbmState.Action.R2;
++                case KeyEvent.KEYCODE_S: return KbmState.Action.L2;
++                case KeyEvent.KEYCODE_A: return KbmState.Action.LS_LEFT;
++                case KeyEvent.KEYCODE_D: return KbmState.Action.LS_RIGHT;
++                case KeyEvent.KEYCODE_I: return KbmState.Action.LS_UP;
++                case KeyEvent.KEYCODE_K: return KbmState.Action.LS_DOWN;
++                default: break;
++            }
++        }
 +        switch (code) {
 +            // Analógico esquerdo
 +            case KeyEvent.KEYCODE_W: return KbmState.Action.LS_UP;

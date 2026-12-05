@@ -1,0 +1,50 @@
+name: Compilar PeaSyo com mouse e teclado
+on:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: patch
+      - uses: actions/checkout@v4
+        with:
+          repository: Geocld/PeaSyo
+          ref: 953067545d71b3dc197442d244d833b3a6738d76
+          path: app
+      - name: Aplicar mouse e teclado
+        run: git -C app apply ../patch/mouse-teclado.patch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+      - name: Ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build protobuf-compiler
+          python3 -m pip install protobuf
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;23.1.7779620" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0" > /dev/null
+      - name: Dependencias
+        working-directory: app
+        run: |
+          corepack enable
+          yarn install
+        env:
+          YARN_ENABLE_IMMUTABLE_INSTALLS: 'false'
+      - name: Gerar APK
+        working-directory: app/android
+        run: >
+          ./gradlew assembleRelease
+          -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+          -PPEASYO_RELEASE_STORE_FILE=debug.keystore
+          -PPEASYO_RELEASE_KEY_ALIAS=androiddebugkey
+          -PPEASYO_RELEASE_STORE_PASSWORD=android
+          -PPEASYO_RELEASE_KEY_PASSWORD=android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peasyo-mouse-teclado
+          path: app/android/app/build/outputs/apk/release/*.apk

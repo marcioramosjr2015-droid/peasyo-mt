@@ -48,10 +48,10 @@ index 842f475..c015fb0 100644
      String currentScreen = GamepadManager.getCurrentScreen();
 diff --git a/android/app/src/main/java/com/peasyo/input/KbmState.java b/android/app/src/main/java/com/peasyo/input/KbmState.java
 new file mode 100644
-index 0000000..3c179f5
+index 0000000..0585f39
 --- /dev/null
 +++ b/android/app/src/main/java/com/peasyo/input/KbmState.java
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,121 @@
 +package com.peasyo.input;
 +
 +
@@ -64,7 +64,10 @@ index 0000000..3c179f5
 +            OPTIONS = 1 << 12, SHARE = 1 << 13, TOUCHPAD = 1 << 14, PS = 1 << 15;
 +
 +    /** Ações que não são botões simples */
-+    public enum Action { LS_UP, LS_DOWN, LS_LEFT, LS_RIGHT, WALK, L2, R2 }
++    public enum Action {
++        LS_UP, LS_DOWN, LS_LEFT, LS_RIGHT, WALK, L2, R2,
++        RS_UP, RS_DOWN, RS_LEFT, RS_RIGHT, RS_UP_LEFT, RS_UP_RIGHT, RS_DOWN_LEFT, RS_DOWN_RIGHT
++    }
 +
 +    // Movimento do mouse (contagens por ciclo) que leva o analógico ao máximo com sensibilidade 1.0
 +    static final float FULL_SCALE = 30f;
@@ -81,14 +84,15 @@ index 0000000..3c179f5
 +    public float sensitivity = 1.0f;
 +
 +    public float leftX, leftY, rightX, rightY;
++    private float mouseX, mouseY, keyX, keyY;
 +
 +    public void press(int source, int mask) { held.put(source, mask); }
 +
-+    public void press(int source, Action action) { heldActions.put(source, action); updateLeftStick(); }
++    public void press(int source, Action action) { heldActions.put(source, action); updateSticks(); }
 +
 +    public void release(int source) {
 +        held.remove(source);
-+        if (heldActions.remove(source) != null) updateLeftStick();
++        if (heldActions.remove(source) != null) updateSticks();
 +    }
 +
 +    public int buttons() {
@@ -98,6 +102,35 @@ index 0000000..3c179f5
 +    }
 +
 +    public boolean isActive(Action a) { return heldActions.containsValue(a); }
++
++    private void updateSticks() {
++        updateLeftStick();
++        updateKeyRightStick();
++    }
++
++    private int any(Action... actions) {
++        for (Action a : actions) if (isActive(a)) return 1;
++        return 0;
++    }
++
++    private void updateKeyRightStick() {
++        float x = any(Action.RS_RIGHT, Action.RS_UP_RIGHT, Action.RS_DOWN_RIGHT)
++                - any(Action.RS_LEFT, Action.RS_UP_LEFT, Action.RS_DOWN_LEFT);
++        float y = any(Action.RS_DOWN, Action.RS_DOWN_LEFT, Action.RS_DOWN_RIGHT)
++                - any(Action.RS_UP, Action.RS_UP_LEFT, Action.RS_UP_RIGHT);
++        float len = (float) Math.hypot(x, y);
++        if (len > 1) { x /= len; y /= len; }
++        keyX = x;
++        keyY = y;
++        combineRightStick();
++    }
++
++    /** Teclado numérico tem prioridade sobre o mouse. */
++    private void combineRightStick() {
++        boolean keys = keyX != 0 || keyY != 0;
++        rightX = keys ? keyX : mouseX;
++        rightY = keys ? keyY : mouseY;
++    }
 +
 +    private void updateLeftStick() {
 +        float x = (isActive(Action.LS_RIGHT) ? 1 : 0) - (isActive(Action.LS_LEFT) ? 1 : 0);
@@ -119,15 +152,16 @@ index 0000000..3c179f5
 +            float y = dy * sensitivity / FULL_SCALE;
 +            float len = (float) Math.hypot(x, y);
 +            float out = ANTI_DEADZONE + (1 - ANTI_DEADZONE) * Math.min(1f, len);
-+            rightX = x / len * out;
-+            rightY = y / len * out;
++            mouseX = x / len * out;
++            mouseY = y / len * out;
 +            dx = 0;
 +            dy = 0;
 +            idleTicks = 0;
 +        } else if (++idleTicks >= HOLD_TICKS) {
-+            rightX = 0;
-+            rightY = 0;
++            mouseX = 0;
++            mouseY = 0;
 +        }
++        combineRightStick();
 +        return oldX != rightX || oldY != rightY;
 +    }
 +
@@ -136,14 +170,15 @@ index 0000000..3c179f5
 +        heldActions.clear();
 +        dx = dy = 0;
 +        leftX = leftY = rightX = rightY = 0;
++        mouseX = mouseY = keyX = keyY = 0;
 +    }
 +}
 diff --git a/android/app/src/main/java/com/peasyo/input/KeyboardMouseMapper.java b/android/app/src/main/java/com/peasyo/input/KeyboardMouseMapper.java
 new file mode 100644
-index 0000000..06a87e5
+index 0000000..3ef91c8
 --- /dev/null
 +++ b/android/app/src/main/java/com/peasyo/input/KeyboardMouseMapper.java
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,306 @@
 +package com.peasyo.input;
 +
 +import android.content.Context;
@@ -297,36 +332,56 @@ index 0000000..06a87e5
 +        toast(String.format("Sensibilidade do mouse: %.2f", state.sensitivity));
 +    }
 +
-+    /** Mapeamento do teclado. Edite aqui para trocar as teclas. */
++    /** Mapeamento do teclado para o GTA 6. Edite aqui para trocar as teclas. */
 +    private static Object bindingFor(int code) {
 +        switch (code) {
++            // Analógico esquerdo
 +            case KeyEvent.KEYCODE_W: return KbmState.Action.LS_UP;
 +            case KeyEvent.KEYCODE_S: return KbmState.Action.LS_DOWN;
 +            case KeyEvent.KEYCODE_A: return KbmState.Action.LS_LEFT;
 +            case KeyEvent.KEYCODE_D: return KbmState.Action.LS_RIGHT;
 +            case KeyEvent.KEYCODE_ALT_LEFT: return KbmState.Action.WALK;
-+            case KeyEvent.KEYCODE_SPACE:
-+            case KeyEvent.KEYCODE_ENTER: return KbmState.CROSS;
-+            case KeyEvent.KEYCODE_C:
-+            case KeyEvent.KEYCODE_CTRL_LEFT: return KbmState.CIRCLE;
-+            case KeyEvent.KEYCODE_R: return KbmState.SQUARE;
-+            case KeyEvent.KEYCODE_E: return KbmState.TRIANGLE;
-+            case KeyEvent.KEYCODE_Q: return KbmState.L1;
-+            case KeyEvent.KEYCODE_F: return KbmState.R1;
-+            case KeyEvent.KEYCODE_SHIFT_LEFT: return KbmState.L3;
-+            case KeyEvent.KEYCODE_V: return KbmState.R3;
-+            case KeyEvent.KEYCODE_DPAD_UP:
-+            case KeyEvent.KEYCODE_1: return KbmState.UP;
++            // Teclado numérico: analógico direito, R2 e R1
++            case KeyEvent.KEYCODE_NUMPAD_8: return KbmState.Action.RS_UP;
++            case KeyEvent.KEYCODE_NUMPAD_2: return KbmState.Action.RS_DOWN;
++            case KeyEvent.KEYCODE_NUMPAD_4: return KbmState.Action.RS_LEFT;
++            case KeyEvent.KEYCODE_NUMPAD_6: return KbmState.Action.RS_RIGHT;
++            case KeyEvent.KEYCODE_NUMPAD_7: return KbmState.Action.RS_UP_LEFT;
++            case KeyEvent.KEYCODE_NUMPAD_9: return KbmState.Action.RS_UP_RIGHT;
++            case KeyEvent.KEYCODE_NUMPAD_1: return KbmState.Action.RS_DOWN_LEFT;
++            case KeyEvent.KEYCODE_NUMPAD_3: return KbmState.Action.RS_DOWN_RIGHT;
++            case KeyEvent.KEYCODE_NUMPAD_5: return KbmState.Action.R2;
++            case KeyEvent.KEYCODE_NUMPAD_0: return KbmState.R1;
++            // Direcional
++            case KeyEvent.KEYCODE_DPAD_UP: return KbmState.UP;
 +            case KeyEvent.KEYCODE_DPAD_DOWN:
-+            case KeyEvent.KEYCODE_3: return KbmState.DOWN;
-+            case KeyEvent.KEYCODE_DPAD_LEFT:
-+            case KeyEvent.KEYCODE_4: return KbmState.LEFT;
++            case KeyEvent.KEYCODE_V: return KbmState.DOWN;
++            case KeyEvent.KEYCODE_DPAD_LEFT: return KbmState.LEFT;
 +            case KeyEvent.KEYCODE_DPAD_RIGHT:
-+            case KeyEvent.KEYCODE_2: return KbmState.RIGHT;
++            case KeyEvent.KEYCODE_G: return KbmState.RIGHT;
++            // Sistema
 +            case KeyEvent.KEYCODE_ESCAPE: return KbmState.OPTIONS;
-+            case KeyEvent.KEYCODE_G: return KbmState.SHARE;
-+            case KeyEvent.KEYCODE_TAB: return KbmState.TOUCHPAD;
-+            case KeyEvent.KEYCODE_P: return KbmState.PS;
++            case KeyEvent.KEYCODE_SYSRQ:
++            case KeyEvent.KEYCODE_F9: return KbmState.SHARE;
++            case KeyEvent.KEYCODE_META_LEFT:
++            case KeyEvent.KEYCODE_META_RIGHT:
++            case KeyEvent.KEYCODE_F8: return KbmState.PS;
++            case KeyEvent.KEYCODE_M: return KbmState.TOUCHPAD;
++            // Ações no estilo do GTA V de PC
++            case KeyEvent.KEYCODE_SHIFT_LEFT:
++            case KeyEvent.KEYCODE_SHIFT_RIGHT:
++            case KeyEvent.KEYCODE_E: return KbmState.L3;
++            case KeyEvent.KEYCODE_SPACE:
++            case KeyEvent.KEYCODE_ENTER:
++            case KeyEvent.KEYCODE_NUMPAD_ENTER: return KbmState.CROSS;
++            case KeyEvent.KEYCODE_CTRL_LEFT:
++            case KeyEvent.KEYCODE_H:
++            case KeyEvent.KEYCODE_DEL: return KbmState.CIRCLE;
++            case KeyEvent.KEYCODE_R: return KbmState.SQUARE;
++            case KeyEvent.KEYCODE_F: return KbmState.TRIANGLE;
++            case KeyEvent.KEYCODE_TAB: return KbmState.L1;
++            case KeyEvent.KEYCODE_Q: return KbmState.R1;
++            case KeyEvent.KEYCODE_C: return KbmState.R3;
 +            default: return null;
 +        }
 +    }

@@ -1,0 +1,563 @@
+diff --git a/android/app/src/main/java/com/peasyo/MainActivity.java b/android/app/src/main/java/com/peasyo/MainActivity.java
+index 842f475..c015fb0 100644
+--- a/android/app/src/main/java/com/peasyo/MainActivity.java
++++ b/android/app/src/main/java/com/peasyo/MainActivity.java
+@@ -29,6 +29,7 @@ import android.view.WindowManager;
+ 
+ import com.peasyo.input.UsbDriverService;
+ import com.peasyo.input.ControllerHandler;
++import com.peasyo.input.KeyboardMouseMapper;
+ import com.peasyo.lib.*;
+ import com.peasyo.stream.Dpad;
+ import android.content.SharedPreferences;
+@@ -205,6 +206,35 @@ public class MainActivity extends ReactActivity implements UsbDriverService.UsbD
+     }
+   }
+ 
++  // ===== Teclado e mouse (ativos só enquanto a tela de stream existe) =====
++
++  @Override
++  public boolean dispatchKeyEvent(KeyEvent event) {
++    KeyboardMouseMapper kbm = KeyboardMouseMapper.getActive();
++    if (kbm != null && hasWindowFocus() && kbm.onKey(event)) {
++      return true;
++    }
++    return super.dispatchKeyEvent(event);
++  }
++
++  @Override
++  public boolean dispatchGenericMotionEvent(MotionEvent event) {
++    KeyboardMouseMapper kbm = KeyboardMouseMapper.getActive();
++    if (kbm != null && kbm.onUncapturedMouse(event)) {
++      return true;
++    }
++    return super.dispatchGenericMotionEvent(event);
++  }
++
++  @Override
++  public boolean dispatchTouchEvent(MotionEvent event) {
++    KeyboardMouseMapper kbm = KeyboardMouseMapper.getActive();
++    if (kbm != null && kbm.onUncapturedMouse(event)) {
++      return true;
++    }
++    return super.dispatchTouchEvent(event);
++  }
++
+   @Override
+   public boolean onKeyDown(int keyCode, KeyEvent event) {
+     String currentScreen = GamepadManager.getCurrentScreen();
+diff --git a/android/app/src/main/java/com/peasyo/input/KbmState.java b/android/app/src/main/java/com/peasyo/input/KbmState.java
+new file mode 100644
+index 0000000..3c179f5
+--- /dev/null
++++ b/android/app/src/main/java/com/peasyo/input/KbmState.java
+@@ -0,0 +1,86 @@
++package com.peasyo.input;
++
++
++/** Lógica pura (sem Android) que converte teclado/mouse em estado de DualSense. */
++public class KbmState {
++    // Mesmas máscaras usadas pelo StreamView
++    public static final int CROSS = 1, CIRCLE = 1 << 1, SQUARE = 1 << 2, TRIANGLE = 1 << 3,
++            LEFT = 1 << 4, RIGHT = 1 << 5, UP = 1 << 6, DOWN = 1 << 7,
++            L1 = 1 << 8, R1 = 1 << 9, L3 = 1 << 10, R3 = 1 << 11,
++            OPTIONS = 1 << 12, SHARE = 1 << 13, TOUCHPAD = 1 << 14, PS = 1 << 15;
++
++    /** Ações que não são botões simples */
++    public enum Action { LS_UP, LS_DOWN, LS_LEFT, LS_RIGHT, WALK, L2, R2 }
++
++    // Movimento do mouse (contagens por ciclo) que leva o analógico ao máximo com sensibilidade 1.0
++    static final float FULL_SCALE = 30f;
++    // Pula a zona morta do jogo para movimentos lentos
++    static final float ANTI_DEADZONE = 0.12f;
++    // Ciclos sem movimento antes de centralizar o analógico
++    static final int HOLD_TICKS = 2;
++
++    private final java.util.Map<Integer, Integer> held = new java.util.HashMap<>();
++    private final java.util.Map<Integer, Action> heldActions = new java.util.HashMap<>();
++
++    private float dx, dy;
++    private int idleTicks;
++    public float sensitivity = 1.0f;
++
++    public float leftX, leftY, rightX, rightY;
++
++    public void press(int source, int mask) { held.put(source, mask); }
++
++    public void press(int source, Action action) { heldActions.put(source, action); updateLeftStick(); }
++
++    public void release(int source) {
++        held.remove(source);
++        if (heldActions.remove(source) != null) updateLeftStick();
++    }
++
++    public int buttons() {
++        int mask = 0;
++        for (int m : held.values()) mask |= m;
++        return mask;
++    }
++
++    public boolean isActive(Action a) { return heldActions.containsValue(a); }
++
++    private void updateLeftStick() {
++        float x = (isActive(Action.LS_RIGHT) ? 1 : 0) - (isActive(Action.LS_LEFT) ? 1 : 0);
++        float y = (isActive(Action.LS_DOWN) ? 1 : 0) - (isActive(Action.LS_UP) ? 1 : 0);
++        float len = (float) Math.hypot(x, y);
++        if (len > 1) { x /= len; y /= len; }
++        float scale = isActive(Action.WALK) ? 0.5f : 1f;
++        leftX = x * scale;
++        leftY = y * scale;
++    }
++
++    public void addMouse(float x, float y) { dx += x; dy += y; }
++
++    /** Chamado a cada ciclo. Retorna true se o analógico direito mudou. */
++    public boolean tick() {
++        float oldX = rightX, oldY = rightY;
++        if (dx != 0 || dy != 0) {
++            float x = dx * sensitivity / FULL_SCALE;
++            float y = dy * sensitivity / FULL_SCALE;
++            float len = (float) Math.hypot(x, y);
++            float out = ANTI_DEADZONE + (1 - ANTI_DEADZONE) * Math.min(1f, len);
++            rightX = x / len * out;
++            rightY = y / len * out;
++            dx = 0;
++            dy = 0;
++            idleTicks = 0;
++        } else if (++idleTicks >= HOLD_TICKS) {
++            rightX = 0;
++            rightY = 0;
++        }
++        return oldX != rightX || oldY != rightY;
++    }
++
++    public void clear() {
++        held.clear();
++        heldActions.clear();
++        dx = dy = 0;
++        leftX = leftY = rightX = rightY = 0;
++    }
++}
+diff --git a/android/app/src/main/java/com/peasyo/input/KeyboardMouseMapper.java b/android/app/src/main/java/com/peasyo/input/KeyboardMouseMapper.java
+new file mode 100644
+index 0000000..06a87e5
+--- /dev/null
++++ b/android/app/src/main/java/com/peasyo/input/KeyboardMouseMapper.java
+@@ -0,0 +1,286 @@
++package com.peasyo.input;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.os.Handler;
++import android.os.Looper;
++import android.view.InputDevice;
++import android.view.KeyEvent;
++import android.view.MotionEvent;
++import android.view.View;
++import android.widget.Toast;
++
++import com.peasyo.lib.ControllerState;
++
++/** Liga teclado e mouse físicos ao controle virtual enviado ao PlayStation. */
++public class KeyboardMouseMapper {
++
++    public interface Target {
++        ControllerState getControllerState();
++        void setControllerState(ControllerState state);
++    }
++
++    private static final long TICK_MS = 16;
++    private static final String PREFS = "PeasyoSettings";
++    private static final String PREF_SENS = "KBM_MOUSE_SENSITIVITY";
++    // Identificadores dos botões do mouse (fora da faixa de keycodes)
++    private static final int MOUSE_BASE = 100000;
++
++    private static KeyboardMouseMapper active;
++
++    public static KeyboardMouseMapper getActive() { return active; }
++
++    private final View view;
++    private final Target target;
++    private final KbmState state = new KbmState();
++    private final Handler handler = new Handler(Looper.getMainLooper());
++
++    private boolean mouseEnabled = true; // F12 alterna
++    private boolean running;
++    private int lastButtons;
++    private int lastMouseButtons;
++    private boolean wroteLeft, wroteRight, wroteL2, wroteR2;
++
++    public KeyboardMouseMapper(View view, Target target) {
++        this.view = view;
++        this.target = target;
++    }
++
++    private final Runnable ticker = new Runnable() {
++        @Override
++        public void run() {
++            if (!running) return;
++            if (state.tick()) push();
++            handler.postDelayed(this, TICK_MS);
++        }
++    };
++
++    public void attach() {
++        active = this;
++        state.sensitivity = prefs().getFloat(PREF_SENS, 1.0f);
++        view.setFocusable(true);
++        view.setFocusableInTouchMode(true);
++        view.setOnCapturedPointerListener((v, event) -> onMouse(event));
++        if (!running) {
++            running = true;
++            handler.post(ticker);
++        }
++    }
++
++    public void detach() {
++        releaseAll();
++        running = false;
++        handler.removeCallbacks(ticker);
++        view.releasePointerCapture();
++        if (active == this) active = null;
++    }
++
++    public void onWindowFocusChanged(boolean hasFocus) {
++        if (!hasFocus) releaseAll();
++    }
++
++    private SharedPreferences prefs() {
++        return view.getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++    }
++
++    private void toast(String text) {
++        Toast.makeText(view.getContext(), text, Toast.LENGTH_SHORT).show();
++    }
++
++    private static boolean isKeyboard(KeyEvent event) {
++        InputDevice device = event.getDevice();
++        if (device == null || device.isVirtual()) return false;
++        int sources = device.getSources();
++        if ((sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
++                || (sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
++            return false;
++        }
++        return device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC;
++    }
++
++    private static boolean isMouse(int source) {
++        return (source & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
++                || (source & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
++    }
++
++    /** @return true se o evento foi consumido */
++    public boolean onKey(KeyEvent event) {
++        int code = event.getKeyCode();
++        // Botões laterais/direito do mouse também geram "voltar"/"avançar"; não deixa sair da tela
++        if (mouseEnabled && isMouse(event.getSource())
++                && (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_FORWARD)) {
++            return true;
++        }
++        if (!isKeyboard(event)) return false;
++
++        boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
++        if (!down && event.getAction() != KeyEvent.ACTION_UP) return false;
++
++        if (code == KeyEvent.KEYCODE_F10 || code == KeyEvent.KEYCODE_F11 || code == KeyEvent.KEYCODE_F12) {
++            if (down && event.getRepeatCount() == 0) onShortcut(code);
++            return true;
++        }
++
++        Object binding = bindingFor(code);
++        if (binding == null) return false;
++        if (down) {
++            if (event.getRepeatCount() > 0) return true;
++            press(code, binding);
++        } else {
++            state.release(code);
++        }
++        push();
++        return true;
++    }
++
++    private void onShortcut(int code) {
++        if (code == KeyEvent.KEYCODE_F12) {
++            mouseEnabled = !mouseEnabled;
++            if (mouseEnabled) {
++                grabMouse();
++            } else {
++                releaseAll();
++                view.releasePointerCapture();
++            }
++            toast(mouseEnabled ? "Mouse: modo jogo" : "Mouse liberado (F12 para voltar)");
++            return;
++        }
++        float step = code == KeyEvent.KEYCODE_F11 ? 1.15f : 1f / 1.15f;
++        state.sensitivity = Math.max(0.2f, Math.min(5f, state.sensitivity * step));
++        prefs().edit().putFloat(PREF_SENS, state.sensitivity).apply();
++        toast(String.format("Sensibilidade do mouse: %.2f", state.sensitivity));
++    }
++
++    /** Mapeamento do teclado. Edite aqui para trocar as teclas. */
++    private static Object bindingFor(int code) {
++        switch (code) {
++            case KeyEvent.KEYCODE_W: return KbmState.Action.LS_UP;
++            case KeyEvent.KEYCODE_S: return KbmState.Action.LS_DOWN;
++            case KeyEvent.KEYCODE_A: return KbmState.Action.LS_LEFT;
++            case KeyEvent.KEYCODE_D: return KbmState.Action.LS_RIGHT;
++            case KeyEvent.KEYCODE_ALT_LEFT: return KbmState.Action.WALK;
++            case KeyEvent.KEYCODE_SPACE:
++            case KeyEvent.KEYCODE_ENTER: return KbmState.CROSS;
++            case KeyEvent.KEYCODE_C:
++            case KeyEvent.KEYCODE_CTRL_LEFT: return KbmState.CIRCLE;
++            case KeyEvent.KEYCODE_R: return KbmState.SQUARE;
++            case KeyEvent.KEYCODE_E: return KbmState.TRIANGLE;
++            case KeyEvent.KEYCODE_Q: return KbmState.L1;
++            case KeyEvent.KEYCODE_F: return KbmState.R1;
++            case KeyEvent.KEYCODE_SHIFT_LEFT: return KbmState.L3;
++            case KeyEvent.KEYCODE_V: return KbmState.R3;
++            case KeyEvent.KEYCODE_DPAD_UP:
++            case KeyEvent.KEYCODE_1: return KbmState.UP;
++            case KeyEvent.KEYCODE_DPAD_DOWN:
++            case KeyEvent.KEYCODE_3: return KbmState.DOWN;
++            case KeyEvent.KEYCODE_DPAD_LEFT:
++            case KeyEvent.KEYCODE_4: return KbmState.LEFT;
++            case KeyEvent.KEYCODE_DPAD_RIGHT:
++            case KeyEvent.KEYCODE_2: return KbmState.RIGHT;
++            case KeyEvent.KEYCODE_ESCAPE: return KbmState.OPTIONS;
++            case KeyEvent.KEYCODE_G: return KbmState.SHARE;
++            case KeyEvent.KEYCODE_TAB: return KbmState.TOUCHPAD;
++            case KeyEvent.KEYCODE_P: return KbmState.PS;
++            default: return null;
++        }
++    }
++
++    private void press(int source, Object binding) {
++        if (binding instanceof Integer) state.press(source, (Integer) binding);
++        else state.press(source, (KbmState.Action) binding);
++    }
++
++    public void grabMouse() {
++        if (!mouseEnabled || !view.hasWindowFocus()) return;
++        view.requestFocus();
++        view.requestPointerCapture();
++    }
++
++    /** Mouse ainda não capturado: captura no primeiro movimento ou clique. */
++    public boolean onUncapturedMouse(MotionEvent event) {
++        if (!mouseEnabled || !isMouse(event.getSource())) return false;
++        grabMouse();
++        return true;
++    }
++
++    private boolean onMouse(MotionEvent event) {
++        // Touchpads (inclusive o do DualSense) não são tratados como mouse
++        if (!isMouse(event.getSource())) return true;
++
++        float x = 0, y = 0;
++        if (event.getActionMasked() == MotionEvent.ACTION_MOVE
++                || event.getActionMasked() == MotionEvent.ACTION_HOVER_MOVE) {
++            for (int i = 0; i < event.getHistorySize(); i++) {
++                x += event.getHistoricalX(i);
++                y += event.getHistoricalY(i);
++            }
++            x += event.getX();
++            y += event.getY();
++            state.addMouse(x, y);
++        }
++
++        int buttons = event.getButtonState();
++        if (buttons != lastMouseButtons) {
++            mouseButton(buttons, MotionEvent.BUTTON_PRIMARY, KbmState.Action.R2);
++            mouseButton(buttons, MotionEvent.BUTTON_SECONDARY, KbmState.Action.L2);
++            mouseButton(buttons, MotionEvent.BUTTON_TERTIARY, KbmState.R3);
++            mouseButton(buttons, MotionEvent.BUTTON_BACK, KbmState.L1);
++            mouseButton(buttons, MotionEvent.BUTTON_FORWARD, KbmState.R1);
++            lastMouseButtons = buttons;
++            push();
++        }
++        return true;
++    }
++
++    private void mouseButton(int buttons, int button, Object binding) {
++        boolean now = (buttons & button) != 0;
++        boolean before = (lastMouseButtons & button) != 0;
++        if (now == before) return;
++        if (now) press(MOUSE_BASE + button, binding);
++        else state.release(MOUSE_BASE + button);
++    }
++
++    private void releaseAll() {
++        state.clear();
++        lastMouseButtons = 0;
++        push();
++    }
++
++    /** Aplica só o que o teclado/mouse controla, sem apagar gamepad ou botões na tela. */
++    private void push() {
++        ControllerState cs = target.getControllerState();
++        if (cs == null) return;
++
++        int buttons = state.buttons();
++        boolean l2 = state.isActive(KbmState.Action.L2);
++        boolean r2 = state.isActive(KbmState.Action.R2);
++        boolean left = state.leftX != 0 || state.leftY != 0;
++        boolean right = state.rightX != 0 || state.rightY != 0;
++        if (buttons == 0 && lastButtons == 0 && !l2 && !r2 && !left && !right
++                && !wroteL2 && !wroteR2 && !wroteLeft && !wroteRight) {
++            return;
++        }
++
++        cs.setButtons((cs.getButtons() & ~lastButtons) | buttons);
++        lastButtons = buttons;
++        if (l2 || wroteL2) cs.setL2State((byte) (l2 ? 255 : 0));
++        if (r2 || wroteR2) cs.setR2State((byte) (r2 ? 255 : 0));
++        if (left || wroteLeft) {
++            cs.setLeftX(axis(state.leftX));
++            cs.setLeftY(axis(state.leftY));
++        }
++        if (right || wroteRight) {
++            cs.setRightX(axis(state.rightX));
++            cs.setRightY(axis(state.rightY));
++        }
++        wroteL2 = l2;
++        wroteR2 = r2;
++        wroteLeft = left;
++        wroteRight = right;
++        target.setControllerState(cs);
++    }
++
++    private static short axis(float v) {
++        return (short) (v * Short.MAX_VALUE);
++    }
++}
+diff --git a/android/app/src/main/java/com/peasyo/stream/StreamTextureView.java b/android/app/src/main/java/com/peasyo/stream/StreamTextureView.java
+index ad81f25..ec77ce4 100644
+--- a/android/app/src/main/java/com/peasyo/stream/StreamTextureView.java
++++ b/android/app/src/main/java/com/peasyo/stream/StreamTextureView.java
+@@ -29,6 +29,7 @@ import com.facebook.react.bridge.ReactContext;
+ import com.facebook.react.bridge.ReadableMap;
+ import com.facebook.react.bridge.ReadableType;
+ import com.facebook.react.bridge.WritableMap;
++import com.peasyo.input.KeyboardMouseMapper;
+ import com.peasyo.lib.*;
+ import com.peasyo.log.LogManager;
+ import com.peasyo.session.*;
+@@ -41,7 +42,9 @@ import java.util.HashMap;
+ import java.util.Map;
+ import java.util.Objects;
+ 
+-public class StreamTextureView extends FrameLayout implements TextureView.SurfaceTextureListener {
++public class StreamTextureView extends FrameLayout implements TextureView.SurfaceTextureListener, KeyboardMouseMapper.Target {
++
++    private final KeyboardMouseMapper keyboardMouse = new KeyboardMouseMapper(this, this);
+ 
+     static final String TAG = "StreamTextureView";
+ 
+@@ -195,23 +198,25 @@ public class StreamTextureView extends FrameLayout implements TextureView.Surfac
+     protected void onAttachedToWindow() {
+         super.onAttachedToWindow();
+         Log.d(TAG, "onAttachedToWindow");
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-            requestPointerCapture();
+-            setOnCapturedPointerListener((v, event) -> {
+-                return true;
+-            });
+-        }
+-
++        keyboardMouse.attach();
+     }
+ 
+     @Override
+     protected void onDetachedFromWindow() {
++        keyboardMouse.detach();
+         super.onDetachedFromWindow();
+         Log.d(TAG, "onDetachedFromWindow");
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-            releasePointerCapture();
+-        }
++    }
+ 
++    @Override
++    public void onWindowFocusChanged(boolean hasWindowFocus) {
++        super.onWindowFocusChanged(hasWindowFocus);
++        keyboardMouse.onWindowFocusChanged(hasWindowFocus);
++    }
++
++    @Override
++    public ControllerState getControllerState() {
++        return controllerState;
+     }
+ 
+     protected void initView(Context context) {
+@@ -877,7 +882,7 @@ public class StreamTextureView extends FrameLayout implements TextureView.Surfac
+ 
+     @Override
+     public boolean dispatchKeyEvent(KeyEvent event) {
+-        return handleKeyEvent(event) || super.dispatchKeyEvent(event);
++        return keyboardMouse.onKey(event) || handleKeyEvent(event) || super.dispatchKeyEvent(event);
+     }
+ 
+     @Override
+diff --git a/android/app/src/main/java/com/peasyo/stream/StreamView.java b/android/app/src/main/java/com/peasyo/stream/StreamView.java
+index e86077b..5bd897b 100644
+--- a/android/app/src/main/java/com/peasyo/stream/StreamView.java
++++ b/android/app/src/main/java/com/peasyo/stream/StreamView.java
+@@ -34,6 +34,7 @@ import com.facebook.react.bridge.ReadableMap;
+ import com.facebook.react.bridge.ReadableType;
+ import com.facebook.react.bridge.UiThreadUtil;
+ import com.facebook.react.bridge.WritableMap;
++import com.peasyo.input.KeyboardMouseMapper;
+ import com.peasyo.lib.*;
+ import com.peasyo.log.LogManager;
+ import com.peasyo.session.*;
+@@ -45,7 +46,9 @@ import java.util.Objects;
+ import com.peasyo.utils.OrientationTracker;
+ import com.peasyo.utils.Vector2d;
+ 
+-public class StreamView extends FrameLayout {
++public class StreamView extends FrameLayout implements KeyboardMouseMapper.Target {
++
++    private final KeyboardMouseMapper keyboardMouse = new KeyboardMouseMapper(this, this);
+ 
+     OrientationTracker tracker;
+ 
+@@ -178,17 +181,25 @@ public class StreamView extends FrameLayout {
+     protected void onAttachedToWindow() {
+         super.onAttachedToWindow();
+         Log.d(TAG, "onAttachedToWindow");
+-        requestPointerCapture();
+-        setOnCapturedPointerListener((v, event) -> {
+-            return true;
+-        });
++        keyboardMouse.attach();
+     }
+ 
+     @Override
+     protected void onDetachedFromWindow() {
++        keyboardMouse.detach();
+         super.onDetachedFromWindow();
+         Log.d(TAG, "onDetachedFromWindow");
+-        releasePointerCapture();
++    }
++
++    @Override
++    public void onWindowFocusChanged(boolean hasWindowFocus) {
++        super.onWindowFocusChanged(hasWindowFocus);
++        keyboardMouse.onWindowFocusChanged(hasWindowFocus);
++    }
++
++    @Override
++    public ControllerState getControllerState() {
++        return controllerState;
+     }
+ 
+     private void initView(Context context) {
+@@ -894,7 +905,7 @@ public class StreamView extends FrameLayout {
+ 
+     @Override
+     public boolean dispatchKeyEvent(KeyEvent event) {
+-        return handleKeyEvent(event) || super.dispatchKeyEvent(event);
++        return keyboardMouse.onKey(event) || handleKeyEvent(event) || super.dispatchKeyEvent(event);
+     }
+ 
+     @Override

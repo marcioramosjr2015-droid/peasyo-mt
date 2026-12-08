@@ -1,0 +1,893 @@
+diff --git a/android/app/src/main/assets/framegen/capture.vert b/android/app/src/main/assets/framegen/capture.vert
+new file mode 100644
+index 0000000..17e4800
+--- /dev/null
++++ b/android/app/src/main/assets/framegen/capture.vert
+@@ -0,0 +1,7 @@
++attribute vec2 aPosition;
++uniform mat4 uTexTransform;
++varying vec2 vTexCoord;
++void main() {
++    gl_Position = vec4(aPosition, 0.0, 1.0);
++    vTexCoord = (uTexTransform * vec4(aPosition * 0.5 + 0.5, 0.0, 1.0)).xy;
++}
+diff --git a/android/app/src/main/assets/framegen/luma.frag b/android/app/src/main/assets/framegen/luma.frag
+new file mode 100644
+index 0000000..013901a
+--- /dev/null
++++ b/android/app/src/main/assets/framegen/luma.frag
+@@ -0,0 +1,17 @@
++#version 300 es
++// Reduz 4x e converte para luminância (4 amostras bilineares = bloco 4x4).
++precision highp float;
++uniform sampler2D uSrc;
++uniform vec2 uTexel;   // 1 / tamanho da origem
++uniform float uIsLuma; // 1.0 quando a origem já é luminância
++in vec2 vUv;
++out vec4 outColor;
++float fetch(vec2 o) {
++    vec3 c = textureLod(uSrc, vUv + o * uTexel, 0.0).rgb;
++    return uIsLuma > 0.5 ? c.r : dot(c, vec3(0.299, 0.587, 0.114));
++}
++void main() {
++    float y = fetch(vec2(-1.0, -1.0)) + fetch(vec2(1.0, -1.0))
++            + fetch(vec2(-1.0, 1.0)) + fetch(vec2(1.0, 1.0));
++    outColor = vec4(vec3(y * 0.25), 1.0);
++}
+diff --git a/android/app/src/main/assets/framegen/median.frag b/android/app/src/main/assets/framegen/median.frag
+new file mode 100644
+index 0000000..7de98f3
+--- /dev/null
++++ b/android/app/src/main/assets/framegen/median.frag
+@@ -0,0 +1,23 @@
++#version 300 es
++// Mediana 3x3 do campo de vetores, remove vetores isolados errados.
++precision highp float;
++uniform sampler2D uSrc;
++in vec2 vUv;
++out vec4 outColor;
++void main() {
++    ivec2 size = textureSize(uSrc, 0);
++    ivec2 c = ivec2(gl_FragCoord.xy);
++    vec2 v[9];
++    int n = 0;
++    for (int j = -1; j <= 1; j++)
++        for (int i = -1; i <= 1; i++)
++            v[n++] = texelFetch(uSrc, clamp(c + ivec2(i, j), ivec2(0), size - 1), 0).rg;
++    for (int a = 0; a < 5; a++) {
++        for (int b = a + 1; b < 9; b++) {
++            vec2 lo = min(v[a], v[b]);
++            v[b] = max(v[a], v[b]);
++            v[a] = lo;
++        }
++    }
++    outColor = vec4(v[4], 0.0, 1.0);
++}
+diff --git a/android/app/src/main/assets/framegen/motion_coarse.frag b/android/app/src/main/assets/framegen/motion_coarse.frag
+new file mode 100644
+index 0000000..5ef4d8d
+--- /dev/null
++++ b/android/app/src/main/assets/framegen/motion_coarse.frag
+@@ -0,0 +1,31 @@
++#version 300 es
++// Busca bilateral grossa: compara prev(p - d) com cur(p + d).
++// d é METADE do movimento, então o vetor já nasce no quadro do meio (sem buracos).
++precision highp float;
++uniform sampler2D uPrev;
++uniform sampler2D uCur;
++uniform vec2 uTexel; // 1 / tamanho do nível 2
++in vec2 vUv;
++out vec4 outColor;
++void main() {
++    float best = 1e9;
++    vec2 bestD = vec2(0.0);
++    // Passos de 1 texel: -4..4.
++    for (int y = -4; y <= 4; y++) {
++        for (int x = -4; x <= 4; x++) {
++            vec2 d = vec2(x, y);
++            float cost = 0.0;
++            for (int j = -1; j <= 1; j++) {
++                for (int i = -1; i <= 1; i++) {
++                    vec2 p = vUv + vec2(i, j) * uTexel;
++                    cost += abs(textureLod(uPrev, p - d * uTexel, 0.0).r
++                              - textureLod(uCur, p + d * uTexel, 0.0).r);
++                }
++            }
++            cost += 0.02 * length(d); // prefere pouco movimento em áreas lisas
++            if (cost < best) { best = cost; bestD = d; }
++        }
++    }
++    // Saída em pixels do nível 1 (nível 2 x 4), codificada em passos de 0,25.
++    outColor = vec4((bestD * 16.0 + 128.0) / 255.0, 0.0, 1.0);
++}
+diff --git a/android/app/src/main/assets/framegen/motion_fine.frag b/android/app/src/main/assets/framegen/motion_fine.frag
+new file mode 100644
+index 0000000..d573fb3
+--- /dev/null
++++ b/android/app/src/main/assets/framegen/motion_fine.frag
+@@ -0,0 +1,51 @@
++#version 300 es
++// Refina no nível 1: escolhe entre vetores vizinhos, depois +-1, meio e quarto de pixel.
++precision highp float;
++uniform sampler2D uPrev;
++uniform sampler2D uCur;
++uniform sampler2D uCoarse;
++uniform vec2 uTexel; // 1 / tamanho do nível 1
++in vec2 vUv;
++out vec4 outColor;
++float sad(vec2 d) {
++    float cost = 0.0;
++    for (int j = -1; j <= 1; j++) {
++        for (int i = -1; i <= 1; i++) {
++            vec2 p = vUv + vec2(i, j) * 2.5 * uTexel;
++            cost += abs(textureLod(uPrev, p - d * uTexel, 0.0).r
++                      - textureLod(uCur, p + d * uTexel, 0.0).r);
++        }
++    }
++    return cost / 9.0;
++}
++void main() {
++    vec2 coarseTexel = 1.0 / vec2(textureSize(uCoarse, 0));
++    vec2 bestD = vec2(0.0);
++    float best = sad(bestD); // vetor zero sempre concorre (HUD parado)
++    // Candidatos: o vetor grosso deste bloco e o dos 4 vizinhos.
++    vec2 offsets[5] = vec2[5](vec2(0, 0), vec2(-1, 0), vec2(1, 0), vec2(0, -1), vec2(0, 1));
++    for (int i = 0; i < 5; i++) {
++        vec2 d = (textureLod(uCoarse, vUv + offsets[i] * coarseTexel, 0.0).rg * 255.0 - 128.0) / 4.0;
++        float cost = sad(d) + 0.001;
++        if (cost < best) { best = cost; bestD = d; }
++    }
++    vec2 center = bestD;
++    for (int y = -1; y <= 1; y++) {
++        for (int x = -1; x <= 1; x++) {
++            vec2 d = center + vec2(x, y);
++            float cost = sad(d) + 0.0005 * length(vec2(x, y));
++            if (cost < best) { best = cost; bestD = d; }
++        }
++    }
++    for (float step = 0.5; step > 0.2; step *= 0.5) {
++        center = bestD;
++        for (int y = -1; y <= 1; y++) {
++            for (int x = -1; x <= 1; x++) {
++                vec2 d = center + vec2(x, y) * step;
++                float cost = sad(d);
++                if (cost < best - 0.0002) { best = cost; bestD = d; }
++            }
++        }
++    }
++    outColor = vec4((bestD * 4.0 + 128.0) / 255.0, 0.0, 1.0);
++}
+diff --git a/android/app/src/main/assets/framegen/present.frag b/android/app/src/main/assets/framegen/present.frag
+new file mode 100644
+index 0000000..b670017
+--- /dev/null
++++ b/android/app/src/main/assets/framegen/present.frag
+@@ -0,0 +1,6 @@
++#version 300 es
++precision highp float;
++uniform sampler2D uSrc;
++in vec2 vUv;
++out vec4 outColor;
++void main() { outColor = textureLod(uSrc, vUv, 0.0); }
+diff --git a/android/app/src/main/assets/framegen/propagate.frag b/android/app/src/main/assets/framegen/propagate.frag
+new file mode 100644
+index 0000000..d3c2d41
+--- /dev/null
++++ b/android/app/src/main/assets/framegen/propagate.frag
+@@ -0,0 +1,37 @@
++#version 300 es
++// Propagação: cada bloco testa o vetor dos vizinhos a uStep blocos de distância.
++// Espalha os vetores certos para onde a busca grossa errou.
++precision highp float;
++uniform sampler2D uPrev;
++uniform sampler2D uCur;
++uniform sampler2D uMotion;
++uniform vec2 uTexel; // 1 / tamanho do nível 1
++uniform float uStep;
++in vec2 vUv;
++out vec4 outColor;
++float sad(vec2 d) {
++    float cost = 0.0;
++    for (int j = -1; j <= 1; j++) {
++        for (int i = -1; i <= 1; i++) {
++            vec2 p = vUv + vec2(i, j) * 2.5 * uTexel;
++            cost += abs(textureLod(uPrev, p - d * uTexel, 0.0).r
++                      - textureLod(uCur, p + d * uTexel, 0.0).r);
++        }
++    }
++    return cost / 9.0;
++}
++void main() {
++    vec2 block = 1.0 / vec2(textureSize(uMotion, 0));
++    vec2 bestCode = textureLod(uMotion, vUv, 0.0).rg;
++    float best = sad((bestCode * 255.0 - 128.0) / 4.0);
++    for (int y = -1; y <= 1; y++) {
++        for (int x = -1; x <= 1; x++) {
++            if (x == 0 && y == 0) continue;
++            vec2 code = textureLod(uMotion, vUv + vec2(x, y) * uStep * block, 0.0).rg;
++            if (code == bestCode) continue;
++            float cost = sad((code * 255.0 - 128.0) / 4.0) + 0.0005;
++            if (cost < best) { best = cost; bestCode = code; }
++        }
++    }
++    outColor = vec4(bestCode, 0.0, 1.0);
++}
+diff --git a/android/app/src/main/assets/framegen/quad.vert b/android/app/src/main/assets/framegen/quad.vert
+new file mode 100644
+index 0000000..6f0cd5a
+--- /dev/null
++++ b/android/app/src/main/assets/framegen/quad.vert
+@@ -0,0 +1,8 @@
++#version 300 es
++// Triângulo que cobre a tela inteira, sem buffers.
++out vec2 vUv;
++void main() {
++    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
++    vUv = p;
++    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
++}
+diff --git a/android/app/src/main/assets/framegen/synth.frag b/android/app/src/main/assets/framegen/synth.frag
+new file mode 100644
+index 0000000..f25d50d
+--- /dev/null
++++ b/android/app/src/main/assets/framegen/synth.frag
+@@ -0,0 +1,22 @@
++#version 300 es
++// Gera o quadro do meio.
++precision highp float;
++uniform sampler2D uPrev;
++uniform sampler2D uCur;
++uniform sampler2D uMotion;
++uniform vec2 uMotionTexel; // 1 / tamanho do nível 1
++in vec2 vUv;
++out vec4 outColor;
++float diff(vec3 a, vec3 b) { return dot(abs(a - b), vec3(0.299, 0.587, 0.114)); }
++void main() {
++    vec2 o = (textureLod(uMotion, vUv, 0.0).rg * 255.0 - 128.0) / 4.0 * uMotionTexel;
++    vec3 a = textureLod(uPrev, vUv - o, 0.0).rgb;
++    vec3 b = textureLod(uCur, vUv + o, 0.0).rgb;
++    vec3 cur = textureLod(uCur, vUv, 0.0).rgb;
++    vec3 prev = textureLod(uPrev, vUv, 0.0).rgb;
++    // Onde os dois lados não batem (oclusão, corte de cena), usa o quadro real.
++    vec3 color = mix((a + b) * 0.5, cur, smoothstep(0.08, 0.25, diff(a, b)));
++    // Pixel que não mudou (HUD, legendas) não é deslocado.
++    color = mix(cur, color, smoothstep(0.01, 0.04, diff(prev, cur)));
++    outColor = vec4(color, 1.0);
++}
+diff --git a/android/app/src/main/java/com/peasyo/stream/StreamFsrView.java b/android/app/src/main/java/com/peasyo/stream/StreamFsrView.java
+index 0b8e29e..0ac297b 100644
+--- a/android/app/src/main/java/com/peasyo/stream/StreamFsrView.java
++++ b/android/app/src/main/java/com/peasyo/stream/StreamFsrView.java
+@@ -14,6 +14,7 @@ import com.peasyo.lib.ConnectInfo;
+ import com.peasyo.lib.ConnectVideoProfile;
+ import com.peasyo.lib.ControllerState;
+ import com.peasyo.lib.Codec;
++import com.peasyo.stream.fsr.FrameGenVideoProcessor;
+ import com.peasyo.stream.fsr.FsrVideoProcessor;
+ import com.peasyo.stream.fsr.VideoProcessingGLSurfaceView;
+ 
+@@ -23,6 +24,7 @@ import com.peasyo.stream.fsr.VideoProcessingGLSurfaceView;
+ 
+     private VideoProcessingGLSurfaceView fsrSurfaceView;
+     private FsrVideoProcessor fsrVideoProcessor;
++    private FrameGenVideoProcessor frameGenProcessor;
+     private boolean pendingStart;
+ 
+     public StreamFsrView(Context context) {
+@@ -33,10 +35,11 @@ import com.peasyo.stream.fsr.VideoProcessingGLSurfaceView;
+     protected void initView(Context context) {
+         Log.d(TAG, "Init and add fsr surfaceView");
+         fsrVideoProcessor = new FsrVideoProcessor(context);
++        frameGenProcessor = new FrameGenVideoProcessor(context, fsrVideoProcessor);
+         fsrSurfaceView = new VideoProcessingGLSurfaceView(
+                 context,
+                 false,
+-                fsrVideoProcessor,
++                frameGenProcessor,
+                 new VideoProcessingGLSurfaceView.SurfaceListener() {
+                     @Override
+                     public void onInputSurfaceAvailable(SurfaceTexture surface) {
+@@ -107,6 +110,12 @@ import com.peasyo.stream.fsr.VideoProcessingGLSurfaceView;
+     @Override
+     public void setConnectInfo(ConnectInfo connectInfo, ReadableMap streamInfo) {
+         super.setConnectInfo(connectInfo, streamInfo);
++        // Esta view agora atende FSR e/ou o interpolador; cada um tem sua opção.
++        boolean fsr = !streamInfo.hasKey("fsr") || streamInfo.getBoolean("fsr");
++        boolean frameGen = streamInfo.hasKey("frameGen") && streamInfo.getBoolean("frameGen");
++        if (fsrVideoProcessor != null) {
++            fsrVideoProcessor.setFsrEnabled(fsr);
++        }
+         if (fsrSurfaceView != null && connectInfo != null) {
+             ConnectVideoProfile profile = connectInfo.getVideoProfile();
+             if (profile != null) {
+@@ -114,6 +123,11 @@ import com.peasyo.stream.fsr.VideoProcessingGLSurfaceView;
+                 if (fsrVideoProcessor != null) {
+                     fsrVideoProcessor.setHdrToneMappingEnabled(profile.getCodec() == Codec.CODEC_H265_HDR);
+                 }
++                if (frameGenProcessor != null) {
++                    // Só interpola streams de 30 fps (30 reais + 30 gerados).
++                    frameGenProcessor.setEnabled(frameGen && profile.getMaxFPS() == 30);
++                    frameGenProcessor.setHdrToneMappingEnabled(profile.getCodec() == Codec.CODEC_H265_HDR);
++                }
+             }
+         }
+     }
+diff --git a/android/app/src/main/java/com/peasyo/stream/fsr/FrameGenVideoProcessor.java b/android/app/src/main/java/com/peasyo/stream/fsr/FrameGenVideoProcessor.java
+new file mode 100644
+index 0000000..1180f8a
+--- /dev/null
++++ b/android/app/src/main/java/com/peasyo/stream/fsr/FrameGenVideoProcessor.java
+@@ -0,0 +1,431 @@
++package com.peasyo.stream.fsr;
++
++import android.content.Context;
++import android.opengl.EGL14;
++import android.opengl.EGLDisplay;
++import android.opengl.EGLExt;
++import android.opengl.EGLSurface;
++import android.opengl.GLES20;
++import android.opengl.GLES30;
++import android.util.Log;
++
++import androidx.media3.common.util.GlUtil.GlException;
++import androidx.media3.common.util.UnstableApi;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.FloatBuffer;
++import java.nio.charset.StandardCharsets;
++
++/**
++ * Interpolador 30 -> 60 fps só com shaders na GPU.
++ *
++ * A cada quadro real N: mostra o quadro gerado entre N-1 e N e, ~16,7 ms depois, o N.
++ * Latência adicionada: cerca de meio período (16,7 ms) mais o tempo de GPU.
++ * Quando desativado ou sem suporte, repassa tudo ao processador original.
++ */
++@UnstableApi
++public class FrameGenVideoProcessor implements VideoProcessingGLSurfaceView.VideoProcessor {
++
++    private static final String TAG = "FrameGen";
++    private static final long HALF_PERIOD_NS = 1_000_000_000L / 60;
++    // Intervalo maior que isso = travada de rede; não interpola através dela.
++    private static final long MAX_GAP_NS = 100_000_000L;
++
++    private final Context context;
++    private final VideoProcessingGLSurfaceView.VideoProcessor fallback;
++
++    private volatile boolean enabled;
++    private volatile boolean hdrInput;
++
++    private boolean supported;
++    private boolean newFrame;
++    private boolean hasHistory;
++    private long lastFrameNs;
++    private int index;
++    private int surfaceWidth;
++    private int surfaceHeight;
++    private int videoWidth;
++    private int videoHeight;
++
++    private int captureProgram, lumaProgram, coarseProgram, fineProgram,
++            propagateProgram, medianProgram, synthProgram, presentProgram;
++
++    private final Target[] color = new Target[2];
++    private final Target[] level1 = new Target[2];
++    private final Target[] level2 = new Target[2];
++    private Target coarse, fine, filtered;
++    private final Target[] spread = new Target[2];
++
++    private final FloatBuffer triangle = ByteBuffer.allocateDirect(6 * 4)
++            .order(ByteOrder.nativeOrder()).asFloatBuffer();
++
++    private long statsStartNs;
++    private int statsReal, statsGenerated;
++
++    public FrameGenVideoProcessor(Context context, VideoProcessingGLSurfaceView.VideoProcessor fallback) {
++        this.context = context.getApplicationContext();
++        this.fallback = fallback;
++        triangle.put(new float[]{-1f, -1f, 3f, -1f, -1f, 3f}).position(0);
++    }
++
++    public void setEnabled(boolean value) {
++        enabled = value;
++    }
++
++    public void setHdrToneMappingEnabled(boolean value) {
++        hdrInput = value;
++    }
++
++    @Override
++    public void initialize(int major, int minor, String extensions) {
++        fallback.initialize(major, minor, extensions);
++        supported = false;
++        if (major < 3) {
++            Log.w(TAG, "Requer OpenGL ES 3.0; interpolador desativado");
++            return;
++        }
++        try {
++            // A captura usa o mesmo fragment shader do passthrough (inclui tone map HDR).
++            captureProgram = link("framegen/capture.vert", "fsr/2.0/passthrough_fragment.glsl");
++            lumaProgram = link("framegen/quad.vert", "framegen/luma.frag");
++            coarseProgram = link("framegen/quad.vert", "framegen/motion_coarse.frag");
++            fineProgram = link("framegen/quad.vert", "framegen/motion_fine.frag");
++            propagateProgram = link("framegen/quad.vert", "framegen/propagate.frag");
++            medianProgram = link("framegen/quad.vert", "framegen/median.frag");
++            synthProgram = link("framegen/quad.vert", "framegen/synth.frag");
++            presentProgram = link("framegen/quad.vert", "framegen/present.frag");
++            supported = true;
++        } catch (IOException | IllegalStateException e) {
++            Log.e(TAG, "Falha ao compilar shaders; interpolador desativado", e);
++        }
++    }
++
++    @Override
++    public void setSurfaceSize(int width, int height) {
++        fallback.setSurfaceSize(width, height);
++        surfaceWidth = width;
++        surfaceHeight = height;
++    }
++
++    @Override
++    public void onNewFrame() {
++        newFrame = true;
++    }
++
++    @Override
++    public void draw(int frameTexture, long frameTimestampUs, int frameWidth, int frameHeight,
++                     float[] transformMatrix) throws GlException {
++        boolean isNew = newFrame;
++        newFrame = false;
++
++        if (!enabled || !supported || frameWidth <= 0 || frameHeight <= 0
++                || surfaceWidth <= 0 || surfaceHeight <= 0) {
++            hasHistory = false;
++            fallback.draw(frameTexture, frameTimestampUs, frameWidth, frameHeight, transformMatrix);
++            return;
++        }
++
++        if (frameWidth != videoWidth || frameHeight != videoHeight) {
++            allocate(frameWidth, frameHeight);
++        }
++
++        GLES30.glBindVertexArray(0);
++        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
++        GLES20.glDisable(GLES20.GL_BLEND);
++
++        if (!isNew) {
++            // Redesenho sem quadro novo: repete o último quadro real.
++            if (hasHistory) {
++                present(color[index]);
++            }
++            return;
++        }
++
++        long now = System.nanoTime();
++        boolean interpolate = hasHistory && now - lastFrameNs < MAX_GAP_NS;
++        lastFrameNs = now;
++
++        int previous = index;
++        index = 1 - index;
++        capture(frameTexture, transformMatrix);
++        buildPyramid();
++        hasHistory = true;
++        statsReal++;
++
++        if (interpolate) {
++            estimateMotion(previous);
++            synthesize(previous);
++            EGLDisplay display = EGL14.eglGetCurrentDisplay();
++            EGLSurface surface = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW);
++            EGLExt.eglPresentationTimeANDROID(display, surface, now);
++            EGL14.eglSwapBuffers(display, surface); // entrega o quadro gerado
++            present(color[index]);                  // o GLSurfaceView entrega o real
++            EGLExt.eglPresentationTimeANDROID(display, surface, now + HALF_PERIOD_NS);
++            statsGenerated++;
++        } else {
++            present(color[index]);
++        }
++        logStats(now);
++    }
++
++    @Override
++    public void release() {
++        fallback.release();
++        releaseTargets();
++        int[] programs = {captureProgram, lumaProgram, coarseProgram, fineProgram,
++                propagateProgram, medianProgram, synthProgram, presentProgram};
++        for (int program : programs) {
++            if (program != 0) {
++                GLES20.glDeleteProgram(program);
++            }
++        }
++        supported = false;
++    }
++
++    private void capture(int frameTexture, float[] transformMatrix) {
++        bindTarget(color[index]);
++        GLES20.glUseProgram(captureProgram);
++        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
++        GLES20.glBindTexture(0x8D65 /* GL_TEXTURE_EXTERNAL_OES */, frameTexture);
++        setInt(captureProgram, "inputTexture", 0);
++        setFloat(captureProgram, "uHdrToneMap", hdrInput ? 1f : 0f);
++        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(captureProgram, "uTexTransform"),
++                1, false, transformMatrix, 0);
++        int position = GLES20.glGetAttribLocation(captureProgram, "aPosition");
++        GLES20.glEnableVertexAttribArray(position);
++        GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 0, triangle);
++        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 3);
++        GLES20.glDisableVertexAttribArray(position);
++    }
++
++    private void buildPyramid() {
++        downscale(color[index], level1[index], false);
++        downscale(level1[index], level2[index], true);
++    }
++
++    private void downscale(Target source, Target destination, boolean sourceIsLuma) {
++        bindTarget(destination);
++        GLES20.glUseProgram(lumaProgram);
++        bindTexture(lumaProgram, "uSrc", 0, source);
++        setVec2(lumaProgram, "uTexel", 1f / source.width, 1f / source.height);
++        setFloat(lumaProgram, "uIsLuma", sourceIsLuma ? 1f : 0f);
++        drawTriangle();
++    }
++
++    private void estimateMotion(int previous) {
++        bindTarget(coarse);
++        GLES20.glUseProgram(coarseProgram);
++        bindTexture(coarseProgram, "uPrev", 0, level2[previous]);
++        bindTexture(coarseProgram, "uCur", 1, level2[index]);
++        setVec2(coarseProgram, "uTexel", 1f / level2[index].width, 1f / level2[index].height);
++        drawTriangle();
++
++        bindTarget(fine);
++        GLES20.glUseProgram(fineProgram);
++        bindTexture(fineProgram, "uPrev", 0, level1[previous]);
++        bindTexture(fineProgram, "uCur", 1, level1[index]);
++        bindTexture(fineProgram, "uCoarse", 2, coarse);
++        setVec2(fineProgram, "uTexel", 1f / level1[index].width, 1f / level1[index].height);
++        drawTriangle();
++
++        Target from = fine;
++        int pass = 0;
++        for (int step = 4; step >= 1; step /= 2) {
++            Target to = spread[pass++ % 2];
++            bindTarget(to);
++            GLES20.glUseProgram(propagateProgram);
++            bindTexture(propagateProgram, "uPrev", 0, level1[previous]);
++            bindTexture(propagateProgram, "uCur", 1, level1[index]);
++            bindTexture(propagateProgram, "uMotion", 2, from);
++            setVec2(propagateProgram, "uTexel", 1f / level1[index].width, 1f / level1[index].height);
++            setFloat(propagateProgram, "uStep", step);
++            drawTriangle();
++            from = to;
++        }
++
++        bindTarget(filtered);
++        GLES20.glUseProgram(medianProgram);
++        bindTexture(medianProgram, "uSrc", 0, from);
++        drawTriangle();
++    }
++
++    private void synthesize(int previous) {
++        bindScreen();
++        GLES20.glUseProgram(synthProgram);
++        bindTexture(synthProgram, "uPrev", 0, color[previous]);
++        bindTexture(synthProgram, "uCur", 1, color[index]);
++        bindTexture(synthProgram, "uMotion", 2, filtered);
++        setVec2(synthProgram, "uMotionTexel", 1f / level1[index].width, 1f / level1[index].height);
++        drawTriangle();
++    }
++
++    private void present(Target source) {
++        bindScreen();
++        GLES20.glUseProgram(presentProgram);
++        bindTexture(presentProgram, "uSrc", 0, source);
++        drawTriangle();
++    }
++
++    private void drawTriangle() {
++        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 3);
++        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
++    }
++
++    private void allocate(int width, int height) {
++        releaseTargets();
++        videoWidth = width;
++        videoHeight = height;
++        int w1 = Math.max(1, width / 4), h1 = Math.max(1, height / 4);
++        int w2 = Math.max(1, w1 / 4), h2 = Math.max(1, h1 / 4);
++        for (int i = 0; i < 2; i++) {
++            color[i] = new Target(width, height, GLES20.GL_LINEAR);
++            level1[i] = new Target(w1, h1, GLES20.GL_LINEAR);
++            level2[i] = new Target(w2, h2, GLES20.GL_LINEAR);
++        }
++        coarse = new Target(w2, h2, GLES20.GL_NEAREST);
++        fine = new Target(Math.max(1, w1 / 2), Math.max(1, h1 / 2), GLES20.GL_NEAREST);
++        filtered = new Target(fine.width, fine.height, GLES20.GL_LINEAR);
++        for (int i = 0; i < 2; i++) {
++            spread[i] = new Target(fine.width, fine.height, GLES20.GL_NEAREST);
++        }
++        hasHistory = false;
++    }
++
++    private void releaseTargets() {
++        for (int i = 0; i < 2; i++) {
++            if (color[i] != null) color[i].delete();
++            if (level1[i] != null) level1[i].delete();
++            if (level2[i] != null) level2[i].delete();
++            color[i] = level1[i] = level2[i] = null;
++            if (spread[i] != null) spread[i].delete();
++            spread[i] = null;
++        }
++        if (coarse != null) coarse.delete();
++        if (fine != null) fine.delete();
++        if (filtered != null) filtered.delete();
++        coarse = fine = filtered = null;
++        videoWidth = videoHeight = 0;
++        hasHistory = false;
++    }
++
++    private void bindTarget(Target target) {
++        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target.framebuffer);
++        GLES20.glViewport(0, 0, target.width, target.height);
++    }
++
++    private void bindScreen() {
++        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
++        GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight);
++    }
++
++    private static void bindTexture(int program, String name, int unit, Target target) {
++        GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + unit);
++        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.texture);
++        setInt(program, name, unit);
++    }
++
++    private static void setInt(int program, String name, int value) {
++        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, name), value);
++    }
++
++    private static void setFloat(int program, String name, float value) {
++        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, name), value);
++    }
++
++    private static void setVec2(int program, String name, float x, float y) {
++        GLES20.glUniform2f(GLES20.glGetUniformLocation(program, name), x, y);
++    }
++
++    private int link(String vertexAsset, String fragmentAsset) throws IOException {
++        int vertex = compile(GLES20.GL_VERTEX_SHADER, vertexAsset);
++        int fragment = compile(GLES20.GL_FRAGMENT_SHADER, fragmentAsset);
++        int program = GLES20.glCreateProgram();
++        GLES20.glAttachShader(program, vertex);
++        GLES20.glAttachShader(program, fragment);
++        GLES20.glLinkProgram(program);
++        GLES20.glDeleteShader(vertex);
++        GLES20.glDeleteShader(fragment);
++        int[] status = new int[1];
++        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, status, 0);
++        if (status[0] == 0) {
++            String log = GLES20.glGetProgramInfoLog(program);
++            GLES20.glDeleteProgram(program);
++            throw new IllegalStateException(fragmentAsset + ": " + log);
++        }
++        return program;
++    }
++
++    private int compile(int type, String asset) throws IOException {
++        String source;
++        try (InputStream in = context.getAssets().open(asset);
++             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
++            byte[] buffer = new byte[4096];
++            int read;
++            while ((read = in.read(buffer)) != -1) {
++                out.write(buffer, 0, read);
++            }
++            source = new String(out.toByteArray(), StandardCharsets.UTF_8);
++        }
++        int shader = GLES20.glCreateShader(type);
++        GLES20.glShaderSource(shader, source);
++        GLES20.glCompileShader(shader);
++        int[] status = new int[1];
++        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0);
++        if (status[0] == 0) {
++            String log = GLES20.glGetShaderInfoLog(shader);
++            GLES20.glDeleteShader(shader);
++            throw new IllegalStateException(asset + ": " + log);
++        }
++        return shader;
++    }
++
++    private void logStats(long now) {
++        if (statsStartNs == 0) {
++            statsStartNs = now;
++            return;
++        }
++        long elapsed = now - statsStartNs;
++        if (elapsed >= 5_000_000_000L) {
++            double seconds = elapsed / 1e9;
++            Log.i(TAG, String.format("reais=%.1f fps, gerados=%.1f fps",
++                    statsReal / seconds, statsGenerated / seconds));
++            statsStartNs = now;
++            statsReal = statsGenerated = 0;
++        }
++    }
++
++    private static final class Target {
++        final int width, height, texture, framebuffer;
++
++        Target(int width, int height, int filter) {
++            this.width = width;
++            this.height = height;
++            int[] id = new int[1];
++            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
++            GLES20.glGenTextures(1, id, 0);
++            texture = id[0];
++            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
++            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, width, height, 0,
++                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
++            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, filter);
++            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, filter);
++            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
++            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
++            GLES20.glGenFramebuffers(1, id, 0);
++            framebuffer = id[0];
++            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebuffer);
++            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
++                    GLES20.GL_TEXTURE_2D, texture, 0);
++            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
++        }
++
++        void delete() {
++            GLES20.glDeleteTextures(1, new int[]{texture}, 0);
++            GLES20.glDeleteFramebuffers(1, new int[]{framebuffer}, 0);
++        }
++    }
++}
+diff --git a/android/app/src/main/java/com/peasyo/stream/fsr/VideoProcessingGLSurfaceView.java b/android/app/src/main/java/com/peasyo/stream/fsr/VideoProcessingGLSurfaceView.java
+index 5fc6bab..b3d3059 100644
+--- a/android/app/src/main/java/com/peasyo/stream/fsr/VideoProcessingGLSurfaceView.java
++++ b/android/app/src/main/java/com/peasyo/stream/fsr/VideoProcessingGLSurfaceView.java
+@@ -209,6 +209,7 @@ public class VideoProcessingGLSurfaceView extends GLSurfaceView {
+                     surfaceTexture.updateTexImage();
+                     frameTimestampUs = surfaceTexture.getTimestamp() / 1000;
+                     surfaceTexture.getTransformMatrix(transformMatrix);
++                    videoProcessor.onNewFrame();
+                 }
+             }
+ 
+@@ -379,6 +380,10 @@ public class VideoProcessingGLSurfaceView extends GLSurfaceView {
+                   float[] transformMatrix) throws GlException;
+ 
+         void release();
++
++        /** Chamado antes de draw() somente quando há um quadro de vídeo novo. */
++        default void onNewFrame() {
++        }
+     }
+ 
+     public interface SurfaceListener {
+diff --git a/src/common/settings/display.ts b/src/common/settings/display.ts
+index 816c850..8f028b1 100644
+--- a/src/common/settings/display.ts
++++ b/src/common/settings/display.ts
+@@ -50,6 +50,16 @@ const display = [
+       {value: true, text: t('Enable')},
+     ],
+   },
++  {
++    name: 'frame_gen_gpu',
++    type: 'radio',
++    title: t('FrameGenGpuTitle'),
++    description: t('FrameGenGpuDesc'),
++    data: [
++      {value: false, text: t('Disable')},
++      {value: true, text: t('Enable')},
++    ],
++  },
+   {
+     name: 'maxOperatingRate',
+     type: 'radio',
+diff --git a/src/languages/en.ts b/src/languages/en.ts
+index 5f42b62..a1fa91b 100644
+--- a/src/languages/en.ts
++++ b/src/languages/en.ts
+@@ -612,6 +612,9 @@ export default {
+     FSRTitle: 'Super Resolution (AMD FSR 1.0)',
+     FSRDesc:
+       'Enable AMD FSR 1.0 super resolution technology, which is an experimental feature that may have compatibility or stability issues. It is recommended for use on high-performance devices',
++    FrameGenGpuTitle: 'GPU interpolator (30 → 60 FPS)',
++    FrameGenGpuDesc:
++      'Generates 30 extra frames per second on the GPU. Only works with a 30 FPS stream and adds about 17 ms of latency. Replaces FSR while active.',
+     SmartFrameGenerationTitle: 'Smart frame generation',
+     SmartFrameGenerationDesc:
+       'Use smart frame generation to interpolate some game video streams for smoother results. Note that not all devices are supported.\nTip: If the current game only runs at 30 FPS, setting the stream to 30 FPS usually gives the best result.',
+diff --git a/src/languages/es.ts b/src/languages/es.ts
+index a137cd6..37db897 100644
+--- a/src/languages/es.ts
++++ b/src/languages/es.ts
+@@ -574,6 +574,9 @@ export default {
+     FSRTitle: 'Super Resolución (AMD FSR 1.0)',
+     FSRDesc:
+       'Habilitar la tecnología de super resolución AMD FSR 1.0, que es una función experimental que puede tener problemas de compatibilidad o estabilidad. Se recomienda usarla en dispositivos de alto rendimiento.',
++    FrameGenGpuTitle: 'Interpolador GPU (30 → 60 FPS)',
++    FrameGenGpuDesc:
++      'Genera 30 fotogramas extra por segundo en la GPU. Solo funciona con transmisión a 30 FPS y añade unos 17 ms de latencia. Sustituye a FSR mientras está activo.',
+     SmartFrameGenerationTitle: 'Generación inteligente de fotogramas',
+     SmartFrameGenerationDesc:
+       'Usa la generación inteligente de fotogramas para interpolar algunos flujos de video de juegos y lograr un resultado más fluido. Ten en cuenta que no todos los dispositivos son compatibles.\nConsejo: si el juego actual solo funciona a 30 FPS, configurar la transmisión a 30 FPS suele dar el mejor resultado.',
+diff --git a/src/languages/zh.ts b/src/languages/zh.ts
+index 015c0ac..d3bab75 100644
+--- a/src/languages/zh.ts
++++ b/src/languages/zh.ts
+@@ -623,6 +623,9 @@ export default {
+     FSRTitle: '超分辨率(AMD FSR 1.0)',
+     FSRDesc:
+       '启用AMD FSR 1.0超分辨率技术，该功能为实验性功能可能会有兼容性或稳定性问题，建议在高性能设备上使用',
++    FrameGenGpuTitle: 'GPU 插帧（30 → 60 帧）',
++    FrameGenGpuDesc:
++      '使用 GPU 每秒额外生成 30 帧。仅适用于 30 帧串流，增加约 17 毫秒延迟。启用时替代 FSR。',
+     SmartFrameGenerationTitle: '智能插帧',
+     SmartFrameGenerationDesc:
+       '使用智能插帧，可以对某些游戏视频流进行插帧达到更好的效果，注意不是所有设备都适用。\n提示：如当前游戏只有30帧，串流设置为30帧效果最佳。',
+diff --git a/src/languages/zht.ts b/src/languages/zht.ts
+index 01f8e0e..76437aa 100644
+--- a/src/languages/zht.ts
++++ b/src/languages/zht.ts
+@@ -614,6 +614,9 @@ export default {
+     FSRTitle: '超解析度(AMD FSR 1.0)',
+     FSRDesc:
+       '啟用AMD FSR 1.0超解析度技術，該功能為實驗性功能可能會有相容性或穩定性問題，建議在高性能設備上使用',
++    FrameGenGpuTitle: 'GPU 插幀（30 → 60 幀）',
++    FrameGenGpuDesc:
++      '使用 GPU 每秒額外生成 30 幀。僅適用於 30 幀串流，增加約 17 毫秒延遲。啟用時取代 FSR。',
+     SmartFrameGenerationTitle: '智慧插幀',
+     SmartFrameGenerationDesc:
+       '使用智慧插幀，可以對某些遊戲視訊串流進行插幀以達到更好的效果，請注意並非所有裝置都適用。\n提示：如當前遊戲只有30幀，串流設定為30幀效果最佳。',
+diff --git a/src/pages/Stream.tsx b/src/pages/Stream.tsx
+index ffa836c..62d4e39 100644
+--- a/src/pages/Stream.tsx
++++ b/src/pages/Stream.tsx
+@@ -488,6 +488,8 @@ function StreamScreen({navigation, route}) {
+       hapticDiffThreshold: haptic_diff_threshold,
+       hapticFeedbackIntensity: haptic_feedback_intensity,
+       maxOperatingRate: maxOperatingRate,
++      fsr: !!_settings.fsr,
++      frameGen: !!_settings.frame_gen_gpu,
+       audioMode: audio_output_mode,
+       audioSharingMode: audio_sharing_mode,
+       gamepadFeedbackInterval: gamepad_feedback_interval || 8, // 手柄输入最小间隔，默认 8ms
+@@ -1244,7 +1246,7 @@ function StreamScreen({navigation, route}) {
+     if (!streamInfo || !showStreamView) {
+       return null;
+     }
+-    if (settings.fsr) {
++    if (settings.fsr || settings.frame_gen_gpu) {
+       return (
+         <StreamFsrView
+           style={styles.sv}
+diff --git a/src/store/settingStore.ts b/src/store/settingStore.ts
+index dbdb2cc..7264378 100644
+--- a/src/store/settingStore.ts
++++ b/src/store/settingStore.ts
+@@ -20,6 +20,7 @@ export type Settings = {
+   audio_sharing_mode: string;
+   useSurface: boolean;
+   fsr: boolean;
++  frame_gen_gpu: boolean;
+   maxOperatingRate: number;
+   show_performance: boolean;
+   performance_style: boolean;
+@@ -87,6 +88,7 @@ const defaultSettings: Settings = {
+   audio_sharing_mode: 'EXCLUSIVE',
+   useSurface: true,
+   fsr: false,
++  frame_gen_gpu: false,
+   maxOperatingRate: 0x7FFF,
+   show_performance: false,
+   performance_style: true,
